@@ -3,6 +3,7 @@ Dristik AI Strategic Intelligence API Routes
 Exposes Competitor Discovery, Search Console Attribution, Real AI Citation Tracking,
 Commercial Lead-Gen Opportunities, and Agency Multi-Client Workspaces.
 """
+import logging
 import asyncio
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -26,7 +27,7 @@ from app.intelligence.citations.tracker import ai_citation_tracker, AiCitationTr
 from app.geo.benchmark_runner import benchmark_runner, GeoBenchmarkReport
 from app.intelligence.business.lead_gen import lead_gen_engine, CommercialOpportunity
 router = APIRouter(prefix="/intelligence", tags=["Strategic Commercial Intelligence"])
-
+logger = logging.getLogger(__name__)
 
 def _owned_analysis(analysis_id: Optional[str], user: Optional[UserIdentity]):
     """Load a stored audit only for the organization that owns it."""
@@ -369,29 +370,72 @@ def get_commercial_opportunities(
 ):
     """
     Commercial Lead-Generation Void Detector & 1-Click Landing Page Generator.
-    Identifies lucrative buyer queries that competitors cite, generating instant landing page blueprints.
+    Returns an empty list when a valid audit has no usable crawl data.
     """
-    resolved_domain = domain
-    resolved_biz_name = biz_name
-    resolved_niche = niche
+    resolved_domain = domain or ""
+    resolved_biz_name = biz_name or ""
+    resolved_niche = niche or ""
 
-    if analysis_id:
-        run = _owned_analysis(analysis_id, user)
-        if run and run.report and run.report.business_profile:
-            bp = run.report.business_profile
-            resolved_domain = resolved_domain or bp.primary_domain or run.website_url
-            resolved_biz_name = resolved_biz_name or bp.business_name
-            resolved_niche = resolved_niche or bp.industry
+    try:
+        if analysis_id:
+            run = _owned_analysis(analysis_id, user)
 
-    if not resolved_domain and not resolved_biz_name:
-        raise HTTPException(status_code=400, detail="Target domain or business name is required for commercial opportunity detection.")
+            # A run without a report has no crawl evidence to make opportunities from.
+            if run is None or getattr(run, "report", None) is None:
+                return []
 
-    return lead_gen_engine.detect_commercial_opportunities(
-        domain=resolved_domain or "",
-        biz_name=resolved_biz_name or "",
-        niche=resolved_niche or "",
-        analysis_id=analysis_id
-    )
+            report = run.report
+            business_profile = getattr(report, "business_profile", None)
+            resolved_domain = (
+                resolved_domain
+                or getattr(business_profile, "primary_domain", None)
+                or getattr(run, "website_url", None)
+                or getattr(report, "domain", None)
+                or ""
+            )
+            resolved_biz_name = (
+                resolved_biz_name
+                or getattr(business_profile, "business_name", None)
+                or ""
+            )
+            resolved_niche = (
+                resolved_niche
+                or getattr(business_profile, "industry", None)
+                or ""
+            )
+
+        if not resolved_domain and not resolved_biz_name:
+            raise HTTPException(
+                status_code=400,
+                detail="Either domain, biz_name, or a valid analysis_id is required.",
+            )
+
+        opportunities = lead_gen_engine.detect_commercial_opportunities(
+            domain=resolved_domain,
+            biz_name=resolved_biz_name,
+            niche=resolved_niche,
+            analysis_id=analysis_id,
+        )
+        return opportunities or []
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "Commercial lead-gen failed (analysis_id=%s, domain=%s)",
+            analysis_id,
+            resolved_domain or None,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "LEAD_GEN_UNAVAILABLE",
+                "message": "Commercial opportunities are temporarily unavailable.",
+            },
+        ) from exc
+
+
+   
 
 def _portfolio_call(fn, *args, **kwargs):
     from app.workspace.hostnames import InvalidHostname
