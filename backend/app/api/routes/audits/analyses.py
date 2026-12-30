@@ -609,12 +609,17 @@ def _attach_live_search_console(run: Any) -> None:
         return
 
 
-def _ensure_canonical_scorecard(report: Any) -> None:
-    if report is None or getattr(report, "canonical_scorecard", None) is not None:
+def _ensure_canonical_scorecard(report: Any, force_recompute: bool = False) -> None:
+    if report is None:
         return
     try:
         from app.domain.scoring.canonical_scorecard import CanonicalScorecardEngine
-        CanonicalScorecardEngine.evaluate_from_report(report)
+        from app.domain.scoring.canonical_view import reconcile_report_scores
+
+        card = getattr(report, "canonical_scorecard", None)
+        if force_recompute or card is None:
+            CanonicalScorecardEngine.evaluate_from_report(report, force_recompute=True)
+        reconcile_report_scores(report)
     except Exception:
         pass
 
