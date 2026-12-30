@@ -345,16 +345,23 @@ class ModelRouter:
             return creds["model_reasoning"]
         return creds["model_fast"]
 
-    def _next_model_after_missing(
+def _next_model_after_missing(
         self, current_model: str, fast_model: str, tried_missing: set
     ) -> Optional[str]:
-        """Pick a different live model after a 404 / model_not_found. None if none remain."""
+        """Pick a different live model after a 404 / model_not_found error. None if none remain."""
         tried_missing.add(current_model)
-        provider = getattr(self.client, "provider", "")
+        provider = (getattr(self.client, "provider", "") or "").lower()
         if provider == "groq":
             candidates = [GROQ_DEFAULT_FAST, GROQ_DEFAULT_REASONING, fast_model]
         elif provider in ("anthropic", "claude"):
             candidates = [ANTHROPIC_DEFAULT_FAST, ANTHROPIC_FALLBACK_MODEL, fast_model]
+        elif provider == "openrouter":
+            creds = settings.get_llm_credentials(provider_override="openrouter")
+            candidates = [
+                creds.get("model_fast"),
+                creds.get("model_reasoning"),
+                fast_model,
+            ]
         else:
             candidates = [fast_model]
         for candidate in candidates:
