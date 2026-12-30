@@ -56,16 +56,32 @@ def _visible_text(markup: str) -> str:
 
 
 def _parse_date(raw: Any) -> Optional[datetime]:
-    if not raw:
+    if raw is None:
         return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+
     s = str(raw).strip()
+    if not s or s.lower() in {"none", "null", "timestamp unavailable"}:
+        return None
+
     for cand in (s, s.replace("Z", "+00:00")):
         try:
             dt = datetime.fromisoformat(cand)
             return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
         except ValueError:
             continue
-    for fmt in ("%d %b %Y", "%d %B %Y", "%B %d, %Y", "%Y-%m-%d"):
+
+    for fmt in (
+        "%d %b %Y",
+        "%d %B %Y",
+        "%B %d, %Y",
+        "%Y-%m-%d",
+        "%B %d, %Y - %H:%M UTC",
+        "%B %d, %Y - %H:%M:%S UTC",
+        "%B %d, %Y · %H:%M UTC",
+        "%B %d, %Y · %H:%M:%S UTC",
+    ):
         try:
             return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
         except ValueError:
@@ -73,10 +89,48 @@ def _parse_date(raw: Any) -> Optional[datetime]:
     return None
 
 
-def evaluate_book(d: Any, book: str, markup: str, *, now: Optional[datetime] = None) -> GateResult:
-    book = book.upper()
-    res = GateResult(book=book)
-    now = now or datetime.now(timezone.utc)
+def _field(obj: Any, name: str) -> Any:
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _execution_datetime(report: Any, run_metadata: Any = None) -> Optional[datetime]:
+    report_metadata = _field(report, "metadata")
+    report_execution_metadata = _field(report, "execution_metadata")
+    run_metadata_fields = _field(run_metadata, "metadata")
+
+    keys = (
+        "generated_at",
+        "completed_at",
+        "created_at",
+        "timestamp",
+        "execution_timestamp",
+        "audit_timestamp",
+        "updated_at",
+        "started_at",
+    )
+    for source in (
+        report,
+        run_metadata,
+        report_metadata,
+        report_execution_metadata,
+        run_metadata_fields,
+    ):
+        for key in keys:
+            dt = _parse_date(_field(source, key))
+            if dt is not None:
+                return dt
+    return None
+
+
+
+ def evaluate_book(
+    d: Any,
+    book: str,
+    markup: str,
+    *,
+    now: Optional[datetime] = None,
+    run_metadata: Any = None,
+) -> GateResult:
 
     # 1. Count invariants: every finding is owned by exactly one pillar.
     owned_total = sum(len([f for f in d.findings if f.pillar == p]) for p in PILLARS)
@@ -133,23 +187,36 @@ def evaluate_book(d: Any, book: str, markup: str, *, now: Optional[datetime] = N
                 res.warnings.append(f"Crawl accounting: {p}")
 
     # 5. Run date (G-12).
+    # 5. Run date (G-12). Preserve generated_at when valid; use durable run
+    # timestamps only when the report timestamp is absent or unreadable.
     rep = getattr(d, "report", None)
-    raw_ts = (rep.get("generated_at") if isinstance(rep, dict) else getattr(rep, "generated_at", None)) if rep is not None else None
-    dt = _parse_date(raw_ts)
+    dt = _execution_datetime(rep, run_metadata)
     if dt is None:
         res.blockers.append("Audit execution date is missing or unreadable.")
     elif dt > now + timedelta(days=1):
         res.blockers.append(f"Audit execution date {dt.date()} is in the future.")
 
-    return res
+    
 
 
 def evaluate_report_book(report: Any, book: str) -> GateResult:
     from app.reports.books.data import build_book_data
     from app.reports.books.render import build_html
 
+    run_metadata = None
+    analysis_id = _field(report, "analysis_id")
+    if analysis_id:
+        from app.orchestration.orchestrator import orchestrator
+
+        run_metadata = orchestrator.get_run(str(analysis_id))
+
     d = build_book_data(report, embed_screens=False)
-    return evaluate_book(d, book, build_html(d, book.upper(), for_pdf=True))
+    return evaluate_book(
+        d,
+        book,
+        build_html(d, book.upper(), for_pdf=True),
+        run_metadata=run_metadata,
+    )
 
 
 # --------------------------------------------------------------------------- #
