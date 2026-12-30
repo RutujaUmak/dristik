@@ -22,6 +22,8 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+import logging
+logger = logging.getLogger(__name__)
 
 PILLARS = ("SEO", "GEO", "AEO", "CRO")
 # Narrower than the narrative reconciler: the whole book contains legitimate findings about
@@ -56,27 +58,83 @@ def _visible_text(markup: str) -> str:
 
 
 def _parse_date(raw: Any) -> Optional[datetime]:
-    if not raw:
+    if raw is None:
         return None
-    s = str(raw).strip()
-    for cand in (s, s.replace("Z", "+00:00")):
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+
+    text = str(raw).strip()
+    if not text or text.lower() in {"none", "null", "timestamp unavailable"}:
+        return None
+
+    for candidate in (text, text.replace("Z", "+00:00")):
         try:
-            dt = datetime.fromisoformat(cand)
+            dt = datetime.fromisoformat(candidate)
             return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
         except ValueError:
             continue
-    for fmt in ("%d %b %Y", "%d %B %Y", "%B %d, %Y", "%Y-%m-%d"):
+
+    for fmt in (
+        "%d %b %Y",
+        "%d %B %Y",
+        "%B %d, %Y",
+        "%Y-%m-%d",
+        "%B %d, %Y - %H:%M UTC",
+        "%B %d, %Y - %H:%M:%S UTC",
+        "%B %d, %Y · %H:%M UTC",
+        "%B %d, %Y · %H:%M:%S UTC",
+    ):
         try:
-            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
+            return datetime.strptime(text, fmt).replace(tzinfo=timezone.utc)
         except ValueError:
             continue
+
     return None
 
 
-def evaluate_book(d: Any, book: str, markup: str, *, now: Optional[datetime] = None) -> GateResult:
-    book = book.upper()
-    res = GateResult(book=book)
-    now = now or datetime.now(timezone.utc)
+def _read_field(obj: Any, name: str) -> Any:
+    if obj is None:
+        return None
+    return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+
+def _execution_date(report: Any, run_metadata: Any = None) -> Optional[datetime]:
+    manifest = _read_field(report, "crawl_manifest")
+    sources = (
+        report,
+        run_metadata,
+        _read_field(report, "execution_metadata"),
+        _read_field(report, "metadata"),
+        _read_field(run_metadata, "metadata"),
+        manifest,
+        _read_field(manifest, "metadata"),
+    )
+    fields = (
+        "generated_at",
+        "completed_at",
+        "created_at",
+        "updated_at",
+        "timestamp",
+        "execution_timestamp",
+        "audit_timestamp",
+        "started_at",
+    )
+
+    for source in sources:
+        for field_name in fields:
+            dt = _parse_date(_read_field(source, field_name))
+            if dt is not None:
+                return dt
+    return None
+
+def evaluate_book(
+    d: Any,
+    book: str,
+    markup: str,
+    *,
+    now: Optional[datetime] = None,
+    run_metadata: Any = None,
+) -> GateResult:
 
     # 1. Count invariants: every finding is owned by exactly one pillar.
     owned_total = sum(len([f for f in d.findings if f.pillar == p]) for p in PILLARS)
@@ -132,24 +190,39 @@ def evaluate_book(d: Any, book: str, markup: str, *, now: Optional[datetime] = N
             for p in account_crawl(manifest).problems:
                 res.warnings.append(f"Crawl accounting: {p}")
 
-    # 5. Run date (G-12).
+        # 5. Run date (G-12): prefer the report date, then durable run/manifest metadata.
     rep = getattr(d, "report", None)
-    raw_ts = (rep.get("generated_at") if isinstance(rep, dict) else getattr(rep, "generated_at", None)) if rep is not None else None
-    dt = _parse_date(raw_ts)
+    dt = _execution_date(rep, run_metadata)
     if dt is None:
         res.blockers.append("Audit execution date is missing or unreadable.")
     elif dt > now + timedelta(days=1):
         res.blockers.append(f"Audit execution date {dt.date()} is in the future.")
-
-    return res
 
 
 def evaluate_report_book(report: Any, book: str) -> GateResult:
     from app.reports.books.data import build_book_data
     from app.reports.books.render import build_html
 
+    run_metadata = None
+    analysis_id = _read_field(report, "analysis_id")
+    if analysis_id:
+        try:
+            from app.orchestration.orchestrator import orchestrator
+
+            run_metadata = orchestrator.get_run(str(analysis_id))
+        except Exception:
+            logger.exception(
+                "Could not load run timestamp metadata for publication gate (analysis_id=%s)",
+                analysis_id,
+            )
+
     d = build_book_data(report, embed_screens=False)
-    return evaluate_book(d, book, build_html(d, book.upper(), for_pdf=True))
+    return evaluate_book(
+        d,
+        book,
+        build_html(d, book.upper(), for_pdf=True),
+        run_metadata=run_metadata,
+    )
 
 
 # --------------------------------------------------------------------------- #
